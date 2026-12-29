@@ -6,7 +6,9 @@ units use an unprivileged per-instance account and the restrictions in
 sandbox rules: content, publisher and SQLite state need their intended writes.
 
 Authentication uses WebAuthn, protected sessions and replay-resistant challenges.
-Mutations enforce origin/Host and CSRF boundaries. Keep two keys; root-console
+Browser mutations enforce origin/Host and CSRF boundaries. The separate
+[article API](article-api.md) requires Bearer keys and accepts server requests
+without Origin. Keep two passkeys; root-console
 recovery requires a separately stored rotating secret. Never seed browser sessions
 or weaken origin validation to automate an acceptance test.
 

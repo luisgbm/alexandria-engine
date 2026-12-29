@@ -23,6 +23,8 @@ tool, not a requirement for running Alexandria.
   in-page search, archives, sitemaps and redirects. RSS is not generated.
 - **Controlled publishing:** validation of metadata, paths, local links, media
   and URL collisions, atomic release activation, and release rollback.
+- **[Article REST API](docs/article-api.md):** create drafts, upload images, edit,
+  preview and publish with revocable Bearer keys.
 - **Administration:** passkey sign-in, multiple keys with last-key protection,
   root-console recovery, CSRF protection and separate admin feature pages.
 - **Operations:** private analytics from Nginx logs, encrypted Restic backups,

@@ -29,6 +29,8 @@ use std::{
 use uuid::Uuid;
 use webauthn_rs::prelude::*;
 
+#[path = "admin/api.rs"]
+mod api;
 #[path = "admin/editorial.rs"]
 mod editorial;
 #[path = "admin/library.rs"]
@@ -128,6 +130,7 @@ fn database(path: &Path) -> Result<Connection> {
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS credentials(id TEXT PRIMARY KEY,name TEXT NOT NULL,passkey TEXT NOT NULL,created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS api_keys(id TEXT PRIMARY KEY,name TEXT NOT NULL,token_hash TEXT NOT NULL UNIQUE,created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY,csrf_hash TEXT NOT NULL,expires_at INTEGER NOT NULL,auth_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS bootstrap(singleton INTEGER PRIMARY KEY CHECK(singleton=1),token_hash TEXT NOT NULL,expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,time INTEGER NOT NULL,event TEXT NOT NULL,object TEXT NOT NULL);")?;
@@ -226,7 +229,7 @@ pub fn recover(state: &Path, recovery_file: &Path, secrets: &Path) -> Result<()>
         format!("{origin}/#setup={bootstrap}\n").as_bytes(),
     )?;
     let tx = db.transaction()?;
-    tx.execute_batch("DELETE FROM credentials; DELETE FROM sessions; DELETE FROM bootstrap;")?;
+    tx.execute_batch("DELETE FROM credentials; DELETE FROM api_keys; DELETE FROM sessions; DELETE FROM bootstrap;")?;
     tx.execute(
         "INSERT INTO bootstrap VALUES(1,?1,?2)",
         params![digest(&bootstrap), now() + 1800],
@@ -238,7 +241,7 @@ pub fn recover(state: &Path, recovery_file: &Path, secrets: &Path) -> Result<()>
     audit(&tx, "recovery_rotated", "administrator")?;
     tx.commit()?;
     println!(
-        "Credentials and sessions revoked. Restart the admin service. New secrets saved privately to {}",
+        "Credentials, API keys and sessions revoked. Restart the admin service. New secrets saved privately to {}",
         secrets.display()
     );
     Ok(())
@@ -255,7 +258,7 @@ struct Flow {
 }
 struct Capability {
     expires: Instant,
-    session_hash: String,
+    owner_hash: String,
 }
 struct Session {
     hash: String,
@@ -634,6 +637,7 @@ async fn boundary(State(app): State<Shared>, request: Request<Body>, next: Next)
         return forbidden().into_response();
     }
     if !matches!(*request.method(), Method::GET | Method::HEAD)
+        && (!request.uri().path().starts_with("/api/v1/") || headers.contains_key("origin"))
         && headers.get("origin").and_then(|h| h.to_str().ok()) != Some(app.origin.as_str())
     {
         return forbidden().into_response();
@@ -826,6 +830,9 @@ fn router(app: Shared) -> Router {
         .route("/api/auth/login/start", post(login_start))
         .route("/api/auth/login/finish", post(login_finish))
         .route("/api/logout", post(logout))
+        .merge(api::routes(app.clone()))
+        .route("/api/keys", get(api::list).post(api::generate))
+        .route("/api/keys/{id}", axum::routing::delete(api::revoke))
         .route("/api/credentials", get(credentials))
         .route("/api/credentials/{id}/remove", post(remove_credential))
         .route("/api/articles", get(list_entries).post(create_entry))
@@ -1092,7 +1099,7 @@ async fn logout(State(app): State<Shared>, headers: HeaderMap) -> ApiResult<impl
     app.previews
         .lock()
         .unwrap()
-        .retain(|_, c| c.session_hash != session.hash);
+        .retain(|_, c| c.owner_hash != session.hash);
     Ok((
         [(
             "set-cookie",
@@ -1182,7 +1189,7 @@ async fn remove_credential(
     app.previews
         .lock()
         .unwrap()
-        .retain(|_, c| c.session_hash == session.hash);
+        .retain(|_, c| c.owner_hash == session.hash);
     Ok(Json(serde_json::json!({"ok":true,"remaining":remaining})))
 }
 
@@ -1218,6 +1225,9 @@ async fn create_entry(
     Json(input): Json<Create>,
 ) -> ApiResult<Json<Document>> {
     app.session(&headers, true)?;
+    create_document(&app, input)
+}
+fn create_document(app: &App, input: Create) -> ApiResult<Json<Document>> {
     let mut store = app.store.lock().unwrap();
     let kind = input.kind.as_deref().unwrap_or("post");
     if !["post", "page"].contains(&kind) {
@@ -1315,9 +1325,12 @@ async fn save_entry(
     State(app): State<Shared>,
     headers: HeaderMap,
     RoutePath(id): RoutePath<String>,
-    Json(mut input): Json<Save>,
+    Json(input): Json<Save>,
 ) -> ApiResult<Json<Document>> {
     app.session(&headers, true)?;
+    save_document(&app, id, input)
+}
+fn save_document(app: &App, id: String, mut input: Save) -> ApiResult<Json<Document>> {
     let mut store = app.store.lock().unwrap();
     let old = store
         .entries
@@ -1540,9 +1553,12 @@ impl std::io::Seek for BoundedImageOutput {
 async fn upload(
     State(app): State<Shared>,
     headers: HeaderMap,
-    mut multipart: Multipart,
+    multipart: Multipart,
 ) -> ApiResult<Json<serde_json::Value>> {
     app.session(&headers, true)?;
+    upload_image(app, multipart).await
+}
+async fn upload_image(app: Shared, mut multipart: Multipart) -> ApiResult<Json<serde_json::Value>> {
     let _slot = app.upload_slots.clone().try_acquire_owned().map_err(|_| {
         ApiError(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1651,6 +1667,13 @@ async fn preview(
     Json(input): Json<Preview>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let session = app.session(&headers, true)?;
+    render_preview(&app, session.hash, input)
+}
+fn render_preview(
+    app: &App,
+    owner_hash: String,
+    input: Preview,
+) -> ApiResult<Json<serde_json::Value>> {
     if input.html.len() > 512 * 1024 || input.title.len() > 1200 {
         return Err(bad("Conteúdo muito grande para a prévia."));
     }
@@ -1667,7 +1690,7 @@ async fn preview(
         capability.clone(),
         Capability {
             expires: Instant::now() + Duration::from_secs(120),
-            session_hash: session.hash,
+            owner_hash,
         },
     );
     drop(caps);
@@ -1719,13 +1742,13 @@ async fn preview_media(
         if c.expires <= Instant::now() {
             return Err(forbidden());
         }
-        c.session_hash.clone()
+        c.owner_hash.clone()
     };
     {
         let db = app.db.lock().unwrap();
         let valid: bool = db
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=?1 AND expires_at>?2)",
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=?1 AND expires_at>?2 UNION ALL SELECT 1 FROM api_keys WHERE token_hash=?1)",
                 params![owner, now()],
                 |r| r.get(0),
             )

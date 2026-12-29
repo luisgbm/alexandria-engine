@@ -2377,3 +2377,205 @@ async fn native_publication_uses_configured_prefix_timezone_and_category_order()
         Some("/artigos/original/")
     );
 }
+
+#[tokio::test]
+async fn bearer_article_workflow_and_key_revocation() {
+    use serde_json::json;
+    let (temp, p, content, _) = publishing::publishing_tests::setup();
+    let state = temp.path().join("state");
+    write_json(&state.join("publishing.json"), &p).unwrap();
+    let app = make_app(
+        content,
+        &state,
+        "http://localhost:8781".into(),
+        "localhost".into(),
+    )
+    .unwrap();
+    let (cookie, csrf) = authenticated(&app);
+    let name = json!({"name":"Editor"});
+    assert_eq!(
+        call(&app, "POST", "/api/keys", Some(&cookie), None, name.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (_, _, key) = call(&app, "POST", "/api/keys", Some(&cookie), Some(&csrf), name).await;
+    let secret = key["token"].as_str().unwrap();
+    let (_, _, list) = call(&app, "GET", "/api/keys", Some(&cookie), None, json!({})).await;
+    assert_eq!(list["keys"][0]["id"], key["id"]);
+    assert!(!list.to_string().contains(secret));
+    assert!(!list.to_string().contains(&digest(secret)));
+
+    async fn send(
+        app: &Shared,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: impl Into<Body>,
+        mime: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "localhost:8781")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", mime)
+            .body(body.into())
+            .unwrap();
+        let response = router(app.clone()).oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1000000).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+    let mime = "application/json";
+    let articles = "/api/v1/articles";
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            articles,
+            Some(&cookie),
+            Some(&csrf),
+            json!({})
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(&app, "GET", "/api/keys", secret, "", mime).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, draft) = send(&app, "POST", articles, secret, "", mime).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let path = format!("{articles}/{}", draft["metadata"]["id"].as_str().unwrap());
+    let mut image = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(4, 4)
+        .write_to(&mut image, image::ImageFormat::Png)
+        .unwrap();
+    let mut body=b"--test\r\nContent-Disposition: form-data; name=\"image\"; filename=\"art.png\"\r\nContent-Type: image/png\r\n\r\n".to_vec();
+    body.extend(image.into_inner());
+    body.extend_from_slice(b"\r\n--test--\r\n");
+    let (status, upload) = send(
+        &app,
+        "POST",
+        "/api/v1/images",
+        secret,
+        body,
+        "multipart/form-data; boundary=test",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{upload}");
+    let edit=json!({"revision":draft["revision"],"title":"API article","html":"<p>Body</p><script>evil()</script>","auto_permalink":true,
+        "published_local":draft["metadata"]["original_published_local"],"categories":["artigos"],"featured_image":upload["path"],"featured_image_alt":"Art","featured_image_caption":""}).to_string();
+    let (status, saved) = send(&app, "PUT", &path, secret, edit.clone(), mime).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(
+        send(&app, "PUT", &path, secret, edit, mime).await.0,
+        StatusCode::CONFLICT
+    );
+    let preview_path = format!("{path}/preview");
+    let (_, preview) = send(&app, "GET", &preview_path, secret, "", mime).await;
+    assert_eq!(preview["revision"], saved["revision"]);
+    assert_eq!(preview["expected_active"], "baseline");
+    let html = preview["html"].as_str().unwrap();
+    assert!(!html.contains("evil()"));
+    let media = html
+        .split("http://localhost:8781/preview/media/")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let media = format!("/preview/media/{media}");
+    assert_eq!(
+        call(&app, "GET", &media, None, None, json!({})).await.0,
+        StatusCode::OK
+    );
+    let stale = json!({"revision":preview["revision"],"expected_active":"stale"});
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            &format!("{path}/publish"),
+            secret,
+            stale.to_string(),
+            mime
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let publish =
+        json!({"revision":preview["revision"],"expected_active":preview["expected_active"]});
+    let (status, release) = send(
+        &app,
+        "POST",
+        &format!("{path}/publish"),
+        secret,
+        publish.to_string(),
+        mime,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{release}");
+    assert_eq!(release["active"], p.active().unwrap());
+    let revoke = format!("/api/keys/{}", key["id"].as_str().unwrap());
+    assert_eq!(
+        call(
+            &app,
+            "DELETE",
+            &revoke,
+            Some(&cookie),
+            Some(&csrf),
+            json!({})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&app, "GET", &preview_path, secret, "", mime).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&app, "GET", &media, None, None, json!({})).await.0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn api_key_creation_requires_recent_login_and_same_origin() {
+    let (_temp, app) = fixture();
+    let (cookie, csrf) = authenticated(&app);
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/keys")
+        .header("host", "localhost:8781")
+        .header("cookie", &cookie)
+        .header("x-csrf-token", &csrf)
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"name":"Editor"}"#))
+        .unwrap();
+    assert_eq!(
+        router(app.clone()).oneshot(request).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    app.db
+        .lock()
+        .unwrap()
+        .execute("UPDATE sessions SET auth_at=?1", [now() - 301])
+        .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            "/api/keys",
+            Some(&cookie),
+            Some(&csrf),
+            serde_json::json!({"name":"Editor"})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+}

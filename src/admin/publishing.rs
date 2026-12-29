@@ -897,7 +897,7 @@ impl Publisher {
         }
         Ok(library::merge_usages(uses))
     }
-    fn active(&self) -> Result<String> {
+    pub(super) fn active(&self) -> Result<String> {
         let target = fs::canonicalize(self.root.join("current"))?;
         let releases = fs::canonicalize(self.root.join("releases"))?;
         ensure!(
@@ -1595,6 +1595,14 @@ pub(super) async fn publish(
     Json(input): Json<PublishInput>,
 ) -> ApiResult<Json<serde_json::Value>> {
     app.session(&headers, true)?;
+    publish_document(app, id, input, "owner-passkey-session".into()).await
+}
+pub(super) async fn publish_document(
+    app: Shared,
+    id: String,
+    input: PublishInput,
+    actor: String,
+) -> ApiResult<Json<serde_json::Value>> {
     let p = configured(&app)?;
     let guard = app.publish_slots.clone().try_acquire_owned().map_err(|_| {
         ApiError(
@@ -1602,6 +1610,13 @@ pub(super) async fn publish(
             "Já existe uma publicação em andamento.".into(),
         )
     })?;
+    // Report a stale preview as a conflict. deploy checks again under its file lock.
+    if p.active()? != input.expected_active {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "O site mudou. Confira a prévia novamente.".into(),
+        ));
+    }
     let (source, doc) = {
         let store = app.store.lock().unwrap();
         let doc = store
@@ -1622,12 +1637,7 @@ pub(super) async fn publish(
     };
     let active = tokio::task::spawn_blocking(move || {
         let _guard = guard;
-        p.deploy(
-            &source,
-            &doc,
-            &input.expected_active,
-            "owner-passkey-session",
-        )
+        p.deploy(&source, &doc, &input.expected_active, &actor)
     })
     .await
     .map_err(anyhow::Error::from)??;
@@ -1703,7 +1713,7 @@ pub(super) async fn rollback(
 }
 
 #[cfg(test)]
-mod publishing_tests {
+pub(super) mod publishing_tests {
     use super::*;
     #[test]
     fn compact_history_rolls_back_independently_and_deletes_intermediate_versions() {
@@ -2081,7 +2091,7 @@ mod publishing_tests {
             None
         ));
     }
-    fn setup() -> (tempfile::TempDir, Publisher, PathBuf, Document) {
+    pub(in crate::admin) fn setup() -> (tempfile::TempDir, Publisher, PathBuf, Document) {
         let (temp, app) = crate::admin::tests::fixture();
         let content = temp.path().join("content");
         write_json(&content.join("attachments.json"), &Vec::<Attachment>::new()).unwrap();

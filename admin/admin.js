@@ -35,7 +35,7 @@
     catch (_) { notice(`${message} Não foi possível atualizar os painéis. Recarregue a página para conferir.`, true); }
   }
 
-  function loginView() { setAdminMenu(false);$("admin-menu-toggle").hidden=true; $("workspace").hidden = true; $("logout").hidden = true; $("login").hidden = false; }
+  function loginView() { clearApiSecret(); setAdminMenu(false);$("admin-menu-toggle").hidden=true; $("workspace").hidden = true; $("logout").hidden = true; $("login").hidden = false; }
 
   async function api(path, options = {}) {
 
@@ -183,7 +183,53 @@
     if(name==="publications")await loadDeployments();
     if(name==="images")await loadLibrary();
     if(name==="appearance"){await loadDeployments();if(!sidebarDirty)await loadHomepage();}
-    if(name==="security")await loadPasskeys();
+    if(name==="security")await Promise.all([loadPasskeys(),loadApiKeys()]);
+    else clearApiSecret();
+  }
+  function clearApiSecret() {
+    $("api-secret").value="";
+    if($("api-key-dialog").open)$("api-key-dialog").close();
+  }
+  $("api-key-dialog").addEventListener("close",clearApiSecret);
+  $("close-api-key").onclick=clearApiSecret;
+  $("copy-api-key").onclick=async()=>{
+    try {
+      await navigator.clipboard.writeText($("api-secret").value);
+      $("api-copy-status").textContent="Chave copiada.";
+    } catch {
+      $("api-secret").select();
+      $("api-copy-status").textContent="Copie a chave selecionada manualmente.";
+    }
+  };
+  $("api-key-form").onsubmit=event=>{
+    event.preventDefault();
+    return busy(event.submitter,async()=>{
+      const name=$("api-key-name").value.trim();
+      const result=await api("/api/keys",{method:"POST",body:JSON.stringify({name})});
+      $("api-key-name").value="";
+      if($("workspace").hidden || location.pathname!=="/security/")return;
+      $("api-secret").value=result.token;
+      $("api-copy-status").textContent="";
+      $("api-key-dialog").showModal();
+      await loadApiKeys();
+    });
+  };
+  async function loadApiKeys() {
+    const {keys}=await api("/api/keys");
+    $("api-key-list").replaceChildren();
+    $("api-key-empty").hidden=keys.length>0;
+    for(const key of keys){
+      const li=document.createElement("li"),label=document.createElement("span"),button=document.createElement("button");
+      label.textContent=`${key.name} · ${key.id.slice(0,8)} · ${new Date(key.created_at*1000).toLocaleString("pt-BR")}`;
+      button.type="button";button.className="quiet";button.textContent="Revogar chave";
+      button.setAttribute("aria-label",`Revogar chave de ${key.name}`);
+      button.onclick=()=>busy(button,async()=>{
+        if(!confirm(`Revogar a chave de “${key.name}” (${key.id.slice(0,8)})? A integração perderá o acesso imediatamente.`))return;
+        await api(`/api/keys/${encodeURIComponent(key.id)}`,{method:"DELETE"});
+        await refreshAfterSuccess("Chave revogada.",loadApiKeys);
+      });
+      li.append(label,button);$("api-key-list").append(li);
+    }
   }
   let keyToRemove = null;
   async function loadPasskeys() {
