@@ -35,7 +35,7 @@
     catch (_) { notice(`${message} Não foi possível atualizar os painéis. Recarregue a página para conferir.`, true); }
   }
 
-  function loginView() { clearApiSecret(); setAdminMenu(false);$("admin-menu-toggle").hidden=true; $("workspace").hidden = true; $("logout").hidden = true; $("login").hidden = false; }
+  function loginView() { clearApiSecret(); if($("dot-review").open)$("dot-review").close(); if($("dot-consent").open)$("dot-consent").close(); setAdminMenu(false);$("admin-menu-toggle").hidden=true; $("workspace").hidden = true; $("logout").hidden = true; $("login").hidden = false; }
 
   async function api(path, options = {}) {
 
@@ -264,8 +264,50 @@
   async function openApp() {
     const session = await api("/api/session"); csrf=session.csrf;categories=session.site.categories;identity(session);
     $("login").hidden=true;$("workspace").hidden=false;$("admin-menu-toggle").hidden=false;$("logout").hidden=false;
+    if(location.pathname==="/oauth/authorize"){
+      $("dot-consent").showModal();
+      return;
+    }
     await showPage(location.pathname);
+    if(dotReview)await openDotReview();
+
   }
+
+  let dotReview=new URLSearchParams(location.hash.slice(1)).get("review");
+  async function decideDot(allow){
+    $("dot-allow").disabled=$("dot-deny").disabled=true;
+    try{
+      const result=await api("/api/dot/consent"+location.search,{method:"POST",body:JSON.stringify({allow})});
+      location.replace(result.redirect);
+    }catch(error){
+      $("dot-message").textContent=error.message;
+      $("dot-allow").disabled=$("dot-deny").disabled=false;
+    }
+  }
+  $("dot-allow").onclick=()=>decideDot(true);
+  $("dot-deny").onclick=()=>decideDot(false);
+  $("dot-consent").addEventListener("cancel",event=>{event.preventDefault();decideDot(false);});
+  async function openDotReview(){
+    const path="/api/dot/review/"+encodeURIComponent(dotReview);
+    dotReview=null;
+    let preview;
+    try{preview=await api(path,{method:"POST",body:"{}"});}
+    catch(error){notice(error.message,true);return;}
+    $("dot-frame").srcdoc=preview.html;
+    $("dot-review-message").textContent="";
+    const button=$("dot-approve");
+    button.disabled=false;
+    button.onclick=async()=>{
+      button.disabled=true;
+      try{
+        await api(path,{method:"POST",body:JSON.stringify({approve:true,revision:preview.revision})});
+        $("dot-review-message").textContent="Versão aprovada. Volte ao Dot e peça para publicar.";
+      }catch(error){$("dot-review-message").textContent=error.message;button.disabled=false;}
+    };
+    $("dot-review").showModal();
+  }
+  $("dot-close").onclick=()=>$("dot-review").close();
+  $("dot-review").addEventListener("close",()=>{$("dot-frame").srcdoc="";$("dot-approve").onclick=null;});
 
   let analyticsGeneration=0;
   async function loadAnalytics(){

@@ -6,7 +6,7 @@ pub(super) async fn list(State(app): State<Shared>, headers: HeaderMap) -> ApiRe
     app.session(&headers, false)?;
     let db = app.db.lock().unwrap();
     let mut stmt = db
-        .prepare("SELECT id,name,created_at FROM api_keys ORDER BY created_at DESC,id")
+        .prepare("SELECT id,name,created_at FROM api_keys WHERE id NOT IN (SELECT key_id FROM dot_grants WHERE refresh_until IS NULL OR refresh_until <= unixepoch()) ORDER BY created_at DESC,id")
         .map_err(anyhow::Error::from)?;
     let keys = stmt
         .query_map([], |row| {
@@ -81,12 +81,12 @@ pub(super) async fn revoke(
 }
 
 #[derive(Clone)]
-struct Key {
-    id: String,
-    hash: String,
+pub(super) struct Key {
+    pub(super) id: String,
+    pub(super) hash: String,
 }
 
-fn authenticate(app: &App, headers: &HeaderMap) -> Result<Option<Key>> {
+pub(super) fn authenticate(app: &App, headers: &HeaderMap) -> Result<Option<Key>> {
     let mut values = headers.get_all("authorization").iter();
     let Some((scheme, secret)) = values
         .next()
@@ -150,7 +150,7 @@ async fn upload(State(app): State<Shared>, multipart: Multipart) -> ApiResult<Js
     upload_image(app, multipart).await
 }
 
-fn article(app: &App, id: &str) -> ApiResult<Document> {
+pub(super) fn article(app: &App, id: &str) -> ApiResult<Document> {
     let store = app.store.lock().unwrap();
     store
         .entries
@@ -169,7 +169,7 @@ async fn update_article(
     save_document(&app, id, input)
 }
 
-async fn preview_article(
+pub(super) async fn preview_article(
     State(app): State<Shared>,
     Extension(key): Extension<Key>,
     RoutePath(id): RoutePath<String>,

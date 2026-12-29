@@ -24,6 +24,7 @@ unicode-normalization = "0.1"
 url = "2"
 jsonschema = { version = "0.60.0", default-features = false }
 [target.'cfg(unix)'.dependencies]
+base64 = "0.21"
 axum = { version = "0.8.9", features = ["multipart"] }
 tokio = { version = "1.54.1", features = ["full"] }
 webauthn-rs = "0.5.5"

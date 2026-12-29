@@ -35,6 +35,10 @@ mod api;
 mod editorial;
 #[path = "admin/library.rs"]
 mod library;
+#[path = "admin/mcp.rs"]
+mod mcp;
+#[path = "admin/oauth.rs"]
+mod oauth;
 
 pub fn compact_publisher_media(
     state: &std::path::Path,
@@ -131,6 +135,7 @@ fn database(path: &Path) -> Result<Connection> {
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS credentials(id TEXT PRIMARY KEY,name TEXT NOT NULL,passkey TEXT NOT NULL,created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS api_keys(id TEXT PRIMARY KEY,name TEXT NOT NULL,token_hash TEXT NOT NULL UNIQUE,created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS dot_grants(key_id TEXT PRIMARY KEY REFERENCES api_keys(id) ON DELETE CASCADE,code_hash TEXT UNIQUE,challenge TEXT,code_until INTEGER,access_until INTEGER,refresh_hash TEXT UNIQUE,refresh_until INTEGER);
 CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY,csrf_hash TEXT NOT NULL,expires_at INTEGER NOT NULL,auth_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS bootstrap(singleton INTEGER PRIMARY KEY CHECK(singleton=1),token_hash TEXT NOT NULL,expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,time INTEGER NOT NULL,event TEXT NOT NULL,object TEXT NOT NULL);")?;
@@ -484,6 +489,7 @@ struct App {
     host: String,
     user: Uuid,
     flows: Mutex<HashMap<String, Flow>>,
+    reviews: Mutex<HashMap<String, mcp::Review>>,
     previews: Mutex<HashMap<String, Capability>>,
     upload_slots: Arc<tokio::sync::Semaphore>,
     rate: Mutex<VecDeque<Instant>>,
@@ -636,8 +642,11 @@ async fn boundary(State(app): State<Shared>, request: Request<Body>, next: Next)
     if headers.get("host").and_then(|h| h.to_str().ok()) != Some(app.host.as_str()) {
         return forbidden().into_response();
     }
+    let path = request.uri().path();
+    let machine =
+        path.starts_with("/api/v1/") || matches!(path, "/mcp" | "/oauth/register" | "/oauth/token");
     if !matches!(*request.method(), Method::GET | Method::HEAD)
-        && (!request.uri().path().starts_with("/api/v1/") || headers.contains_key("origin"))
+        && (!machine || headers.contains_key("origin"))
         && headers.get("origin").and_then(|h| h.to_str().ok()) != Some(app.origin.as_str())
     {
         return forbidden().into_response();
@@ -765,6 +774,7 @@ fn make_app(content: PathBuf, state: &Path, origin: String, rp: String) -> Resul
         host,
         user,
         flows: Mutex::new(HashMap::new()),
+        reviews: Mutex::new(HashMap::new()),
         previews: Mutex::new(HashMap::new()),
         upload_slots: heavy_slots.clone(),
         rate: Mutex::new(VecDeque::new()),
@@ -831,6 +841,9 @@ fn router(app: Shared) -> Router {
         .route("/api/auth/login/finish", post(login_finish))
         .route("/api/logout", post(logout))
         .merge(api::routes(app.clone()))
+        .merge(oauth::routes())
+        .route("/mcp", post(mcp::handle))
+        .route("/api/dot/review/{code}", post(mcp::review))
         .route("/api/keys", get(api::list).post(api::generate))
         .route("/api/keys/{id}", axum::routing::delete(api::revoke))
         .route("/api/credentials", get(credentials))
@@ -1559,18 +1572,7 @@ async fn upload(
     upload_image(app, multipart).await
 }
 async fn upload_image(app: Shared, mut multipart: Multipart) -> ApiResult<Json<serde_json::Value>> {
-    let _slot = app.upload_slots.clone().try_acquire_owned().map_err(|_| {
-        ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Aguarde o envio das outras imagens.".into(),
-        )
-    })?;
-    let _publication_lock = app
-        .publisher
-        .as_ref()
-        .map(|p| p.lock())
-        .transpose()
-        .map_err(|_| bad("Aguarde a publicação terminar antes de enviar a imagem."))?;
+    let slot = admit_image(&app)?;
     let field = multipart
         .next_field()
         .await
@@ -1581,6 +1583,28 @@ async fn upload_image(app: Shared, mut multipart: Multipart) -> ApiResult<Json<s
         .bytes()
         .await
         .map_err(|_| bad("Imagem muito grande."))?;
+    store_image(app, slot, original_name, bytes).await
+}
+fn admit_image(app: &App) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+    app.upload_slots.clone().try_acquire_owned().map_err(|_| {
+        ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Aguarde o envio das outras imagens.".into(),
+        )
+    })
+}
+async fn store_image(
+    app: Shared,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+    original_name: String,
+    bytes: axum::body::Bytes,
+) -> ApiResult<Json<serde_json::Value>> {
+    let _publication_lock = app
+        .publisher
+        .as_ref()
+        .map(|p| p.lock())
+        .transpose()
+        .map_err(|_| bad("Aguarde a publicação terminar antes de enviar a imagem."))?;
     if bytes.len() > 8 * 1024 * 1024 {
         return Err(bad("Envie uma imagem de até 8 MB."));
     }

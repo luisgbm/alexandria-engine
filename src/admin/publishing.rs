@@ -1483,8 +1483,8 @@ fn configured(app: &App) -> ApiResult<Publisher> {
 }
 #[derive(Deserialize)]
 pub(super) struct PublishInput {
-    revision: String,
-    expected_active: String,
+    pub(super) revision: String,
+    pub(super) expected_active: String,
 }
 #[derive(Deserialize)]
 pub(super) struct RollbackInput {

@@ -2579,3 +2579,191 @@ async fn api_key_creation_requires_recent_login_and_same_origin() {
         StatusCode::FORBIDDEN
     );
 }
+
+#[tokio::test]
+async fn dot_oauth_and_reviewed_publication() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use serde_json::{Value, json};
+    async fn send(app: &Shared, path: &str, body: String, key: &str) -> Value {
+        let mime = if path == "/oauth/token" {
+            "application/x-www-form-urlencoded"
+        } else {
+            "application/json"
+        };
+        let req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("host", "localhost:8781")
+            .header("authorization", format!("Bearer {key}"))
+            .header("content-type", mime)
+            .body(Body::from(body))
+            .unwrap();
+        let res = router(app.clone()).oneshot(req).await.unwrap();
+        let data = to_bytes(res.into_body(), 2000000).await.unwrap();
+        serde_json::from_slice(&data)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&data)))
+    }
+    async fn tool(app: &Shared, key: &str, name: &str, args: Value) -> Value {
+        send(app,"/mcp",json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":name,"arguments":args}}).to_string(),key).await["result"].clone()
+    }
+    let (tmp, p, content, _) = publishing::publishing_tests::setup();
+    let state = tmp.path().join("state");
+    write_json(&state.join("publishing.json"), &p).unwrap();
+    let app = make_app(
+        content,
+        &state,
+        "http://localhost:8781".into(),
+        "localhost".into(),
+    )
+    .unwrap();
+    let (cookie, csrf) = authenticated(&app);
+    let list = send(
+        &app,
+        "/mcp",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string(),
+        "",
+    )
+    .await;
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
+    assert!(
+        tool(&app, "", "create_draft", json!({})).await["_meta"]["mcp/www_authenticate"].is_array()
+    );
+    let callback = "https://chatgpt.com/connector_platform_oauth_redirect";
+    let registration = send(
+        &app,
+        "/oauth/register",
+        json!({"redirect_uris":[callback]}).to_string(),
+        "",
+    )
+    .await;
+    let client = registration["client_id"].as_str().unwrap();
+    let verifier = token();
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let consent = format!(
+        "/api/dot/consent?client_id={client}&resource=http://localhost:8781/mcp&response_type=code&redirect_uri={callback}&state=test&code_challenge={challenge}&code_challenge_method=S256&scope=articles"
+    );
+    let yes = json!({"allow":true});
+    assert_eq!(
+        call(&app, "POST", &consent, Some(&cookie), None, yes.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &consent.replace(callback, "https://other.example"),
+            Some(&cookie),
+            Some(&csrf),
+            yes.clone()
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (_, _, response) = call(&app, "POST", &consent, Some(&cookie), Some(&csrf), yes).await;
+    let redir = url::Url::parse(response["redirect"].as_str().unwrap()).unwrap();
+    let code = redir.query_pairs().find(|(k, _)| k == "code").unwrap().1;
+    let exchange = format!(
+        "client_id={client}&grant_type=authorization_code&code={code}&redirect_uri={callback}&code_verifier={verifier}"
+    );
+    assert_eq!(
+        send(
+            &app,
+            "/oauth/token",
+            exchange.replace(&verifier, &token()),
+            ""
+        )
+        .await["error"],
+        "invalid_grant"
+    );
+    let auth = send(&app, "/oauth/token", exchange.clone(), "").await;
+    assert_eq!(
+        send(&app, "/oauth/token", exchange, "").await["error"],
+        "invalid_grant"
+    );
+    let first = auth["access_token"].as_str().unwrap();
+    let created = tool(&app, first, "create_draft", json!({})).await;
+    let doc = &created["structuredContent"];
+    let id = &doc["metadata"]["id"];
+    let refresh = format!(
+        "client_id={client}&grant_type=refresh_token&refresh_token={}",
+        auth["refresh_token"].as_str().unwrap()
+    );
+    let rotated = send(&app, "/oauth/token", refresh.clone(), "").await;
+    assert_eq!(
+        send(&app, "/oauth/token", refresh, "").await["error"],
+        "invalid_grant"
+    );
+    let key = rotated["access_token"].as_str().unwrap();
+    assert_eq!(
+        tool(&app, first, "create_draft", json!({})).await["isError"],
+        true
+    );
+    let edit = tool(
+        &app,
+        key,
+        "update_article",
+        json!({"id":id,"revision":doc["revision"],"title":"Dot test","html":"<p>Hello!</p>"}),
+    )
+    .await;
+    assert_eq!(edit["isError"], false, "{edit}");
+    let preview = tool(&app, key, "preview_article", json!({"id":id})).await;
+    let review = preview["structuredContent"]["review_id"].as_str().unwrap();
+    let args = json!({"id":id,"review_id":review});
+    assert_eq!(
+        tool(&app, key, "publish_article", args.clone()).await["isError"],
+        true
+    );
+    let path = format!("/api/dot/review/{review}");
+    let (_, _, page) = call(&app, "POST", &path, Some(&cookie), Some(&csrf), json!({})).await;
+    assert!(page["html"].as_str().unwrap().contains("Hello!"));
+    let approve = json!({"approve":true,"revision":page["revision"]});
+    assert_eq!(
+        call(&app, "POST", &path, None, None, approve.clone())
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&app, "POST", &path, Some(&cookie), Some(&csrf), approve)
+            .await
+            .2["approved"],
+        true
+    );
+    let release = tool(&app, key, "publish_article", args.clone()).await;
+    assert_eq!(release["isError"], false, "{release}");
+    assert_ne!(p.active().unwrap(), "baseline");
+    assert_eq!(
+        tool(&app, key, "publish_article", args).await["isError"],
+        true
+    );
+    let keys = call(&app, "GET", "/api/keys", Some(&cookie), None, json!({}))
+        .await
+        .2;
+    let path = format!("/api/keys/{}", keys["keys"][0]["id"].as_str().unwrap());
+    assert_eq!(
+        call(&app, "DELETE", &path, Some(&cookie), Some(&csrf), json!({}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        tool(&app, key, "create_draft", json!({})).await["isError"],
+        true
+    );
+    assert_eq!(
+        send(
+            &app,
+            "/oauth/token",
+            format!(
+                "client_id={client}&grant_type=refresh_token&refresh_token={}",
+                rotated["refresh_token"].as_str().unwrap()
+            ),
+            ""
+        )
+        .await["error"],
+        "invalid_grant"
+    );
+}
